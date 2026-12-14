@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: school-news-moderation-bot
+    runtime: python
+    plan: starter
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    disk:
+      name: news-bot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_ID
+        sync: false
+      - key: CHANNEL_ID
+        value: "@school34p"
+      - key: DATABASE_PATH
+        value: "/var/data/news_bot.sqlite3"
