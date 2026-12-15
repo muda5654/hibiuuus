@@ -87,7 +87,10 @@ class Config:
 
 
 def start_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
-    rows = [[KeyboardButton("📰 Отправить новость")]]
+    rows = [
+        [KeyboardButton("📰 Отправить новость")],
+        [KeyboardButton("🗑 Удаление поста про себя")],
+    ]
     if is_admin:
         rows.append([KeyboardButton("🛠 Админ панель")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
@@ -106,8 +109,19 @@ def admin_panel_keyboard(submissions: list[dict[str, Any]]) -> InlineKeyboardMar
         [InlineKeyboardButton(f"📰 №{item['id']} — {item['user_name'][:24]}", callback_data=f"open:{item['id']}")]
         for item in submissions
     ]
-    rows.append([InlineKeyboardButton("🔄 Обновить", callback_data="admin_panel")])
+    rows.extend([
+        [InlineKeyboardButton("🚫 Список забаненных", callback_data="admin_bans")],
+        [InlineKeyboardButton("🗑 Заявки на удаление постов", callback_data="admin_deletions")],
+        [InlineKeyboardButton("🔄 Обновить новости", callback_data="admin_panel")],
+    ])
     return InlineKeyboardMarkup(rows)
+
+
+def deletion_review_keyboard(request_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Принять заявку", callback_data=f"delapprove:{request_id}")],
+        [InlineKeyboardButton("❌ Отклонить", callback_data=f"delreject:{request_id}")],
+    ])
 
 
 def moderation_keyboard(submission_id: int) -> InlineKeyboardMarkup:
@@ -344,6 +358,54 @@ async def handle_user_content(
     if text_value == "🛠 Админ панель" and user.id == context.application.bot_data["config"].admin_id:
         await show_admin_panel(update, context)
         return
+    if text_value == "🗑 Удаление поста про себя":
+        db = context.application.bot_data["db"]
+        if await db.is_banned(user.id):
+            await message.reply_text("🚫 Вы не можете отправлять заявки: доступ к боту заблокирован.")
+            return
+        context.application.bot_data["awaiting_users"].discard(user.id)
+        context.application.bot_data["drafts"].pop(user.id, None)
+        cancel_user_album_buffers(context.application, user.id)
+        context.user_data["deletion_request_step"] = "link"
+        context.user_data.pop("deletion_post_url", None)
+        await message.reply_text("Пришли ссылку на пост в Telegram, который нужно удалить.\nНапример: https://t.me/school34p/123")
+        return
+
+    deletion_step = context.user_data.get("deletion_request_step")
+    if deletion_step:
+        if not text_value:
+            await message.reply_text("Отправь ссылку или причину обычным текстовым сообщением.")
+            return
+        if deletion_step == "link":
+            import re
+            if not re.match(r"^https?://t\.me/(?:c/)?[A-Za-z0-9_+-]+/\d+(?:\?.*)?$", text_value):
+                await message.reply_text("Нужна ссылка вида https://t.me/channel/123. Попробуй ещё раз.")
+                return
+            context.user_data["deletion_post_url"] = text_value
+            context.user_data["deletion_request_step"] = "reason"
+            await message.reply_text("Теперь напиши, почему эту публикацию нужно удалить.")
+            return
+        if deletion_step == "reason":
+            db = context.application.bot_data["db"]
+            post_url = context.user_data.pop("deletion_post_url")
+            context.user_data.pop("deletion_request_step", None)
+            request_id = await db.create_deletion_request(user, post_url, text_value)
+            config = context.application.bot_data["config"]
+            await context.bot.send_message(
+                chat_id=config.admin_id,
+                text=(
+                    f"🗑 Заявка на удаление поста №{request_id}\n\n"
+                    f"👤 Автор: {user.full_name} (@{user.username or 'не указан'})\\n"
+                    f"🆔 ID: {user.id}\n"
+                    f"🔗 Ссылка: {post_url}\n"
+                    f"📝 Причина: {text_value}"
+                ),
+                reply_markup=deletion_review_keyboard(request_id),
+                disable_web_page_preview=True,
+            )
+            await message.reply_text("✅ Заявка отправлена администратору на рассмотрение.",
+                                     reply_markup=start_keyboard(user.id == context.application.bot_data["config"].admin_id))
+            return
 
     db: Database = context.application.bot_data["db"]
     if await db.is_banned(user.id):
@@ -537,10 +599,10 @@ async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     message = update.effective_message
     if message is None:
         return
-    if not items:
-        await message.reply_text("📭 Сейчас нет новостей на модерации.", reply_markup=start_keyboard(True))
-        return
-    await message.reply_text(f"📥 Новости на модерации: {len(items)}. Выбери заявку:", reply_markup=admin_panel_keyboard(items))
+    await message.reply_text(
+        f"📥 Новости на модерации: {len(items)}. Выбери раздел:",
+        reply_markup=admin_panel_keyboard(items),
+    )
 
 
 async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -552,10 +614,99 @@ async def admin_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     items = await context.application.bot_data["db"].list_pending()
     await query.answer()
-    if not items:
-        await query.edit_message_text("📭 Сейчас нет новостей на модерации.")
+    await query.edit_message_text(
+        f"📥 Новости на модерации: {len(items)}. Выбери раздел:",
+        reply_markup=admin_panel_keyboard(items),
+    )
+
+
+async def admin_bans_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None:
         return
-    await query.edit_message_text(f"📥 Новости на модерации: {len(items)}. Выбери заявку:", reply_markup=admin_panel_keyboard(items))
+    if query.from_user.id != context.application.bot_data["config"].admin_id:
+        await query.answer("Только для администратора.", show_alert=True)
+        return
+    bans = await context.application.bot_data["db"].list_bans()
+    await query.answer()
+    lines = ["🚫 Забаненные пользователи:"]
+    if not bans:
+        lines.append("Список пуст.")
+    else:
+        for ban in bans[:100]:
+            lines.append(f"• ID {ban['user_id']} — {ban['reason']}")
+        if len(bans) > 100:
+            lines.append(f"… и ещё {len(bans)-100}")
+    await query.edit_message_text(
+        "\\n".join(lines),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Назад", callback_data="admin_panel")]]),
+    )
+
+
+async def admin_deletions_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None:
+        return
+    if query.from_user.id != context.application.bot_data["config"].admin_id:
+        await query.answer("Только для администратора.", show_alert=True)
+        return
+    items = await context.application.bot_data["db"].list_pending_deletion_requests()
+    await query.answer()
+    if not items:
+        await query.edit_message_text(
+            "🗑 Заявок на удаление постов пока нет.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Назад", callback_data="admin_panel")]]),
+        )
+        return
+    lines = ["🗑 Заявки на удаление постов:"]
+    rows = []
+    for item in items[:50]:
+        lines.append(f"№{item['id']} — {item['user_name']} (ID {item['user_id']})")
+        rows.append([InlineKeyboardButton(f"Открыть заявку №{item['id']}", callback_data=f"delopen:{item['id']}")])
+    rows.append([InlineKeyboardButton("🔙 Назад", callback_data="admin_panel")])
+    await query.edit_message_text("\\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def deletion_request_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    if query.from_user.id != context.application.bot_data["config"].admin_id:
+        await query.answer("Только для администратора.", show_alert=True)
+        return
+    action, raw_id = query.data.split(":", 1)
+    request_id = int(raw_id)
+    db = context.application.bot_data["db"]
+    item = await db.get_deletion_request(request_id)
+    if not item:
+        await query.answer("Заявка не найдена.", show_alert=True)
+        return
+    if action == "delopen":
+        await query.answer()
+        await query.edit_message_text(
+            f"🗑 Заявка №{request_id}\\n👤 {item['user_name']} (ID {item['user_id']})\\n"
+            f"🔗 {item['post_url']}\\n📝 Причина: {item['reason']}\\n\\n"
+            "После принятия заявки администратор должен удалить публикацию вручную в канале.",
+            reply_markup=deletion_review_keyboard(request_id),
+            disable_web_page_preview=True,
+        )
+        return
+    if item["status"] != "pending":
+        await query.answer("Заявка уже обработана.", show_alert=True)
+        return
+    new_status = "approved" if action == "delapprove" else "rejected"
+    if not await db.set_deletion_request_status(request_id, new_status):
+        await query.answer("Заявка уже обработана.", show_alert=True)
+        return
+    await query.answer("Решение сохранено.")
+    if action == "delapprove":
+        admin_text = "Заявка принята. Удали публикацию вручную в канале."
+        user_text = "✅ Администратор принял заявку. Удаление публикации будет выполнено администратором канала."
+    else:
+        admin_text = "Заявка отклонена."
+        user_text = "❌ Администратор отклонил заявку на удаление публикации."
+    await notify_user(context.application, item["user_id"], user_text)
+    await query.edit_message_text(admin_text, reply_markup=None)
 
 
 async def open_submission_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -835,6 +986,9 @@ async def main() -> None:
     application.add_handler(CommandHandler("pending", pending_command))
     application.add_handler(CallbackQueryHandler(submit_news_callback, pattern=r"^submit_news$"))
     application.add_handler(CallbackQueryHandler(admin_panel_callback, pattern=r"^admin_panel$"))
+    application.add_handler(CallbackQueryHandler(admin_bans_callback, pattern=r"^admin_bans$"))
+    application.add_handler(CallbackQueryHandler(admin_deletions_callback, pattern=r"^admin_deletions$"))
+    application.add_handler(CallbackQueryHandler(deletion_request_callback, pattern=r"^(delopen|delapprove|delreject):\d+$"))
     application.add_handler(CallbackQueryHandler(open_submission_callback, pattern=r"^open:\d+$"))
     application.add_handler(CallbackQueryHandler(cancel_submit_callback, pattern=r"^cancel_submit$"))
     application.add_handler(CallbackQueryHandler(finish_submit_callback, pattern=r"^finish_submit$"))
