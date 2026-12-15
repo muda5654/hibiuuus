@@ -49,6 +49,19 @@ class Database:
                 banned_by INTEGER NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS deletion_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_name TEXT NOT NULL,
+                username TEXT,
+                post_url TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_deletion_requests_status
+                ON deletion_requests(status);
             """
         )
         self.connection.commit()
@@ -181,6 +194,43 @@ class Database:
                 "SELECT * FROM submissions WHERE status = 'pending' ORDER BY id DESC"
             ).fetchall()
             return [self._decode_submission(row) for row in rows]
+
+    async def list_bans(self) -> list[dict[str, Any]]:
+        async with self.lock:
+            rows = self._conn().execute("SELECT * FROM bans ORDER BY created_at DESC").fetchall()
+            return [dict(row) for row in rows]
+
+    async def create_deletion_request(self, user: Any, post_url: str, reason: str) -> int:
+        async with self.lock:
+            cursor = self._conn().execute(
+                """INSERT INTO deletion_requests
+                   (user_id, user_name, username, post_url, reason, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (user.id, user.full_name, user.username, post_url, reason, utc_now()),
+            )
+            self._conn().commit()
+            return int(cursor.lastrowid)
+
+    async def get_deletion_request(self, request_id: int) -> dict[str, Any] | None:
+        async with self.lock:
+            row = self._conn().execute("SELECT * FROM deletion_requests WHERE id = ?", (request_id,)).fetchone()
+            return dict(row) if row else None
+
+    async def list_pending_deletion_requests(self) -> list[dict[str, Any]]:
+        async with self.lock:
+            rows = self._conn().execute(
+                "SELECT * FROM deletion_requests WHERE status = 'pending' ORDER BY id DESC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    async def set_deletion_request_status(self, request_id: int, status: str) -> bool:
+        async with self.lock:
+            cursor = self._conn().execute(
+                "UPDATE deletion_requests SET status = ? WHERE id = ? AND status = 'pending'",
+                (status, request_id),
+            )
+            self._conn().commit()
+            return cursor.rowcount == 1
 
     async def count_pending(self) -> int:
         async with self.lock:
